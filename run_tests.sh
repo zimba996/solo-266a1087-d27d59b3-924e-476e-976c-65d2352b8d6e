@@ -12,6 +12,9 @@ echo "== Generating sample images =="
 echo "== Core FAT16 unit tests =="
 "$PYTHON" -I tests/test_fat16.py
 
+echo "== VFAT long-file-name tests =="
+"$PYTHON" -I tests/test_vfat.py
+
 echo "== HTTP API integration tests =="
 "$PYTHON" -I tests/test_http_api.py
 

@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from typing import BinaryIO, Iterator, Optional
 
 from . import geometry as G
+from . import lfn as LFN
 from .errors import (
     BadClusterError,
     ChainError,
@@ -34,6 +35,7 @@ from .geometry import (
     DIR_FST_CLUS_LO,
     DIR_NAME,
     DIR_ENTRY_SIZE,
+    DELETED_FLAG,
     FAT_BAD,
     FAT_EOC_MIN,
     FAT_FREE,
@@ -47,9 +49,9 @@ ROOT_PSEUDO_CLUSTER = 0
 
 @dataclass
 class Entry:
-    """One parsed 8.3 directory entry."""
+    """One parsed 8.3 directory entry, optionally backed by an LFN chain."""
 
-    name: str                      # decoded display name (upper case)
+    name: str                      # decoded 8.3 short name (upper case)
     name_field: bytes              # raw 11 byte directory name field
     attr: int
     is_dir: bool
@@ -60,6 +62,11 @@ class Entry:
     dir_chain_head: int            # head cluster of the containing directory
     dir_name: str                  # display path of containing directory
     first_cluster_hi: int
+    # VFAT long name support
+    long_name: Optional[str] = None          # preserved-case LFN, None for 8.3
+    short_name: str = ""                     # decoded 8.3 alias (== name usually)
+    lfn_offsets: list[int] = field(default_factory=list)  # LFN slot offsets
+    lfn_checksum: Optional[int] = None
     # populated for directories after the full tree is built
     children: list["Entry"] = field(default_factory=list)
     # absolute byte offsets of the "." / ".." entries (for editors)
@@ -70,9 +77,25 @@ class Entry:
     def is_file(self) -> bool:
         return not self.is_dir and not self.is_volume_label
 
+    @property
+    def display_name(self) -> str:
+        """Name to show in the tree / API: preserved long case when present."""
+        return self.long_name if self.long_name is not None else self.short_name
+
+    def matches_component(self, component: str) -> bool:
+        """Case-insensitive match against long name or 8.3 short alias."""
+        key = component.casefold()
+        if self.short_name and self.short_name.casefold() == key:
+            return True
+        if self.long_name is not None and self.long_name.casefold() == key:
+            return True
+        # Backwards-compatible fallback to the decoded short name.
+        return self.name.casefold() == key
+
     def to_tree(self) -> dict:
         node = {
-            "name": self.name,
+            "name": self.display_name,
+            "short_name": self.short_name or self.name,
             "type": "directory" if self.is_dir else "file",
             "first_cluster": self.first_cluster if self.first_cluster else None,
         }
@@ -147,12 +170,11 @@ class ParsedImage:
         current_entries = self.root_entries
         target: Optional[Entry] = None
         for depth, comp in enumerate(components):
-            upper = comp.upper()
             target = None
             for e in current_entries:
                 if e.is_volume_label:
                     continue
-                if e.name == upper:
+                if e.matches_component(comp):
                     target = e
                     break
             if target is None:
@@ -162,7 +184,7 @@ class ParsedImage:
             if depth < len(components) - 1:
                 if not target.is_dir:
                     raise DirectoryError(
-                        f"{target.name!r} is a file but a path continues through it",
+                        f"{target.display_name!r} is a file but a path continues through it",
                     )
                 current_entries = target.children
         assert target is not None
@@ -175,16 +197,15 @@ class ParsedImage:
         siblings = self.root_entries
         parent: Optional[Entry] = None
         for comp in components[:-1]:
-            upper = comp.upper()
             nxt = None
             for e in siblings:
-                if not e.is_volume_label and e.name == upper:
+                if not e.is_volume_label and e.matches_component(comp):
                     nxt = e
                     break
             if nxt is None:
                 raise NotFoundError(f"directory {comp!r} not found")
             if not nxt.is_dir:
-                raise DirectoryError(f"{nxt.name!r} is not a directory")
+                raise DirectoryError(f"{nxt.display_name!r} is not a directory")
             parent = nxt
             siblings = nxt.children
         return parent, siblings
@@ -311,16 +332,17 @@ def _parse_entry(
     offset: int,
     dir_chain_head: int,
     dir_name: str,
+    lfn: Optional[LFN.LfnChain] = None,
 ) -> Optional[Entry]:
-    """Parse one 32-byte slot. Returns None for free slots / terminator."""
+    """Parse one 32-byte short directory slot. Returns None for free slots."""
     first_byte = raw[DIR_NAME]
     if first_byte in (0x00, G.FREE_ENTRY_ORD):
         return None
     attr = raw[DIR_ATTR]
     if attr == ATTR_LONG_NAME:
         raise DirectoryError(
-            "long-file-name (LFN) entries are not supported; only pure 8.3 "
-            "directory entries are accepted",
+            "unpaired long-file-name (LFN) slot: 0x0F entry is not part of "
+            "a validated LFN chain",
             offset=offset,
         )
     name_field = raw[DIR_NAME:DIR_NAME + 11]
@@ -361,7 +383,37 @@ def _parse_entry(
         dir_chain_head=dir_chain_head,
         dir_name=dir_name,
         first_cluster_hi=hi,
+        long_name=lfn.long_name if lfn is not None else None,
+        short_name=name,
+        lfn_offsets=list(lfn.offsets) if lfn is not None else [],
+        lfn_checksum=lfn.checksum if lfn is not None else None,
     )
+
+
+def _check_namespace(
+    entry: Entry,
+    namespace: dict[str, int],
+    dir_display: str,
+) -> None:
+    """Enforce the shared long+short case-insensitive directory namespace.
+
+    An entry's own long name and its 8.3 alias may fold to the same key
+    (case-only variation such as ``Notes.TXT`` / ``NOTES.TXT``); that is
+    the same entry and is not a collision.
+    """
+    keys = [LFN.namespace_key(entry.short_name)]
+    if entry.long_name is not None:
+        keys.append(LFN.namespace_key(entry.long_name))
+    for key in keys:
+        prior = namespace.get(key)
+        if prior is not None and prior != entry.entry_offset:
+            raise DirectoryError(
+                f"duplicate name {entry.display_name!r} in directory "
+                f"{dir_display or '/'}: long/short names collide "
+                f"(first slot at offset {prior})",
+                offset=entry.entry_offset,
+            )
+        namespace[key] = entry.entry_offset
 
 
 def _iter_dir_slots(
@@ -392,6 +444,77 @@ def _iter_dir_slots(
                     cluster=cluster,
                 )
             yield raw, start + slot * DIR_ENTRY_SIZE
+
+
+def _scan_directory_entries(
+    f: BinaryIO,
+    geo: G.Geometry,
+    fat: list[int],
+    dir_head: int,
+    dir_display: str,
+) -> list[Entry]:
+    """Stream one directory's slots and return parsed entries.
+
+    Consecutive live ``0x0F`` slots are grouped with the short entry that
+    immediately follows them and fully validated (order, checksum, UTF-16,
+    naming rules, namespace collisions). The scan is streaming: at most one
+    LFN chain (20 slots) is buffered.
+    """
+    entries: list[Entry] = []
+    namespace: dict[str, int] = {}
+    run: list[tuple[bytes, int]] | None = None
+
+    def finalize_run(short_raw: bytes, short_off: int) -> Entry:
+        assert run is not None
+        if (short_raw[DIR_NAME] in (0x00, DELETED_FLAG)
+                or short_raw[DIR_ATTR] == ATTR_LONG_NAME):
+            raise DirectoryError(
+                "orphan or disordered 0x0F chain: LFN run is not followed "
+                "by its live 8.3 entry",
+                offset=run[-1][1] + DIR_ENTRY_SIZE,
+            )
+        chain = LFN.validate_lfn_run(run, short_raw, short_off)
+        return _parse_entry(
+            short_raw, short_off, dir_head, dir_display, lfn=chain,
+        )
+
+    for raw, offset in _iter_dir_slots(f, geo, fat, dir_head):
+        first = raw[DIR_NAME]
+        attr = raw[DIR_ATTR]
+
+        if run is not None:
+            if attr == ATTR_LONG_NAME and first not in (0x00, DELETED_FLAG):
+                run.append((raw, offset))
+                continue
+            entry = finalize_run(raw, offset)
+            run = None
+            if entry.name not in (".", "..") and not entry.is_volume_label:
+                _check_namespace(entry, namespace, dir_display)
+            entries.append(entry)
+            continue
+
+        if first == 0x00:
+            break  # first unused slot terminates the directory listing
+        if first == DELETED_FLAG:
+            continue  # deleted slot (plain or a fully deleted LFN chain)
+        if attr == ATTR_LONG_NAME:
+            run = [(raw, offset)]
+            continue
+
+        entry = _parse_entry(raw, offset, dir_head, dir_display)
+        if entry is None:
+            continue
+        if entry.name not in (".", "..") and not entry.is_volume_label:
+            _check_namespace(entry, namespace, dir_display)
+        entries.append(entry)
+
+    if run is not None:
+        raise DirectoryError(
+            "orphan 0x0F chain: LFN slots run to the end of the directory "
+            "without a companion 8.3 entry",
+            offset=run[0][1],
+        )
+    return entries
 
 
 def _check_dot_entries(
@@ -481,7 +604,6 @@ def parse_image(f: BinaryIO, image_size: int) -> ParsedImage:
     pending: list[tuple[int, int, list[Entry], str]] = [
         (ROOT_PSEUDO_CLUSTER, ROOT_PSEUDO_CLUSTER, parsed.root_entries, ""),
     ]
-    seen_names: dict[int, set[bytes]] = {}
 
     while pending:
         dir_head, parent_head, sink, dir_display = pending.pop(0)
@@ -494,24 +616,9 @@ def parse_image(f: BinaryIO, image_size: int) -> ParsedImage:
                     cluster=dir_head,
                 )
             seen_dir_heads.add(dir_head)
-        local_entries: list[Entry] = []
-        names_here: set[bytes] = set()
-        terminated = False
-        for raw, offset in _iter_dir_slots(f, geo, fat, dir_head):
-            if raw[DIR_NAME] == 0x00:
-                terminated = True
-                break
-            entry = _parse_entry(raw, offset, dir_head, dir_display)
-            if entry is None:
-                continue
-            if entry.name_field in names_here and entry.name not in (".", ".."):
-                raise DirectoryError(
-                    f"duplicate name {entry.name!r} inside directory "
-                    f"{dir_display or '/'}",
-                    offset=offset,
-                )
-            names_here.add(entry.name_field)
-            local_entries.append(entry)
+        local_entries = _scan_directory_entries(
+            f, geo, fat, dir_head, dir_display,
+        )
 
         if not is_root:
             _check_dot_entries(local_entries, dir_head, parent_head, False)
@@ -560,17 +667,16 @@ def parse_image(f: BinaryIO, image_size: int) -> ParsedImage:
                     entry.first_cluster,
                     dir_head,
                     entry.children,
-                    f"{dir_display}/{entry.name}" if dir_display else entry.name,
+                    f"{dir_display}/{entry.display_name}" if dir_display
+                    else entry.display_name,
                 ))
             else:
                 if entry.first_cluster == 0 and entry.file_size != 0:
                     raise LengthMismatchError(
-                        f"file {entry.name!r} has size {entry.file_size} but a "
+                        f"file {entry.display_name!r} has size {entry.file_size} but a "
                         "zero first cluster",
                         offset=entry.entry_offset + DIR_FILE_SIZE,
                     )
-
-        seen_names[dir_head] = names_here
 
     # Remember dot/dotdot offsets on directory entries themselves.
     for entry in parsed.all_entries:

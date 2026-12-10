@@ -16,6 +16,7 @@ import tempfile
 from typing import BinaryIO, Callable, Iterator, Optional
 
 from . import geometry as G
+from . import lfn as LFN
 from .errors import (
     AllocationError,
     ConflictError,
@@ -228,6 +229,190 @@ class FatEditor:
         raise NotFoundError(f"entry {name11!r} not found in directory {dir_head}")
 
     # ------------------------------------------------------------------
+    # VFAT-aware directory resolution and slot layout
+    # ------------------------------------------------------------------
+    def resolve_dir_entry(self, components: list[str]) -> Optional[Entry]:
+        """Resolve existing directory components; ``None`` means the root."""
+        entries = self.parsed.root_entries
+        parent: Optional[Entry] = None
+        for comp in components:
+            match = next(
+                (e for e in entries
+                 if not e.is_volume_label and e.matches_component(comp)),
+                None,
+            )
+            if match is None:
+                raise NotFoundError(f"directory {comp!r} not found")
+            if not match.is_dir:
+                raise DirectoryError(f"{comp!r} is not a directory")
+            parent = match
+            entries = match.children
+        return parent
+
+    def _children_of(self, dir_head: int) -> list[Entry]:
+        if dir_head == 0:
+            return self.parsed.root_entries
+        d = self.parsed.entries_by_head.get(dir_head)
+        if d is None:
+            d = next(
+                (e for e in self.parsed.all_entries
+                 if e.is_dir and e.first_cluster == dir_head),
+                None,
+            )
+        if d is None:
+            raise DirectoryError(
+                f"directory chain head {dir_head} is not known",
+                cluster=dir_head,
+            )
+        return d.children
+
+    def find_child_entry(self, dir_head: int, component: str) -> Optional[Entry]:
+        """Find a direct child by case-insensitive long/short name match."""
+        return next(
+            (e for e in self._children_of(dir_head)
+             if not e.is_volume_label and e.matches_component(component)),
+            None,
+        )
+
+    def namespace_keys(self, dir_head: int) -> set[str]:
+        """All case-folded long+short names currently in one directory."""
+        keys: set[str] = set()
+        for e in self._children_of(dir_head):
+            if e.is_volume_label:
+                continue
+            keys.add(LFN.namespace_key(e.short_name))
+            if e.long_name is not None:
+                keys.add(LFN.namespace_key(e.long_name))
+        return keys
+
+    def _dir_chain(self, dir_head: int) -> list[int]:
+        if dir_head == 0:
+            return []
+        return list(self.parsed.chain_of(dir_head))
+
+    def _dir_slot_offset(
+        self, dir_head: int, chain: list[int], index: int,
+    ) -> int:
+        slots_per_cluster = self.geo.bytes_per_cluster // DIR_ENTRY_SIZE
+        if dir_head == 0:
+            return self.geo.root_dir_start_byte + index * DIR_ENTRY_SIZE
+        cluster = chain[index // slots_per_cluster]
+        return (
+            self.geo.cluster_offset(cluster)
+            + (index % slots_per_cluster) * DIR_ENTRY_SIZE
+        )
+
+    @staticmethod
+    def build_short_entry_bytes(
+        name11: bytes, attr: int, first_cluster: int, file_size: int,
+        dos_time: int, dos_date: int,
+    ) -> bytes:
+        """Serialize a 32-byte short (8.3) directory entry."""
+        raw = bytearray(DIR_ENTRY_SIZE)
+        raw[DIR_NAME:DIR_NAME + 11] = name11
+        raw[DIR_ATTR] = attr
+        struct.pack_into("<H", raw, DIR_WRT_TIME, dos_time)
+        struct.pack_into("<H", raw, DIR_WRT_DATE, dos_date)
+        struct.pack_into("<H", raw, DIR_FST_CLUS_LO, first_cluster & 0xFFFF)
+        struct.pack_into("<I", raw, DIR_FILE_SIZE, file_size & 0xFFFFFFFF)
+        return bytes(raw)
+
+    def install_entry_group(
+        self, dir_head: int, group_slots: list[bytes],
+    ) -> dict:
+        """Tighten a directory and append one contiguous entry group.
+
+        The group is ``[LFN slot, ..., short slot]``. Live slots are
+        compacted into a dense prefix (scattered ``0xE5`` deleted slots and
+        unused zero slots are removed); if the result does not fit the
+        current cluster chain a new cluster is appended; trailing clusters
+        emptied by the tightening are reclaimed. The directory itself is
+        never moved as a cluster chain here, so ``.``/``..`` pointers stay
+        valid. Returns the new group's absolute slot offsets.
+        """
+        slots_per_cluster = self.geo.bytes_per_cluster // DIR_ENTRY_SIZE
+        slots = self._dir_slot_offsets(dir_head)
+        live: list[bytes] = []
+        for _off, raw in slots:
+            first = raw[DIR_NAME]
+            if first == LAST_ENTRY_ORD:
+                break
+            if first == DELETED_FLAG:
+                continue
+            live.append(raw)
+
+        existing_count = len(live)
+        new_len = len(group_slots)
+        total_live = existing_count + new_len
+        need_slots = total_live + 1  # plus the 0x00 terminator
+
+        if dir_head == 0:
+            chain: list[int] = []
+            total_capacity = self.geo.root_entries
+            if need_slots > total_capacity:
+                raise AllocationError(
+                    "root directory is full: need "
+                    f"{need_slots} slots but only {total_capacity} exist",
+                )
+        else:
+            chain = self._dir_chain(dir_head)
+            total_capacity = len(chain) * slots_per_cluster
+            if need_slots > total_capacity:
+                deficit = need_slots - total_capacity
+                extra_clusters = (
+                    deficit + slots_per_cluster - 1
+                ) // slots_per_cluster
+                extra_chain = self.allocate(extra_clusters, contiguous=False)
+                if not chain:
+                    chain = list(extra_chain)
+                else:
+                    # link the old chain tail into the newly allocated run
+                    self.patch_fat(chain[-1], extra_chain[0])
+                    chain = chain + list(extra_chain)
+                self.parsed.chains[dir_head] = list(chain)
+                total_capacity = len(chain) * slots_per_cluster
+
+        # Reclaim trailing clusters the compacted layout no longer needs.
+        kept_clusters = total_live // slots_per_cluster + 1
+        if dir_head != 0 and kept_clusters < len(chain):
+            self.patch_fat(chain[kept_clusters - 1], FAT_EOC)
+            for cluster in chain[kept_clusters:]:
+                self.patch_fat(cluster, FAT_FREE)
+                self.parsed.owners.pop(cluster, None)
+            chain = chain[:kept_clusters]
+            self.parsed.chains[dir_head] = list(chain)
+
+        sequence = live + list(group_slots) + [b"\x00" * DIR_ENTRY_SIZE]
+        write_count = (
+            self.geo.root_entries if dir_head == 0
+            else len(chain) * slots_per_cluster
+        )
+        for index in range(write_count):
+            off = self._dir_slot_offset(dir_head, chain, index)
+            self.f.seek(off)
+            if index < len(sequence):
+                self.f.write(sequence[index])
+            else:
+                self.f.write(b"\x00" * DIR_ENTRY_SIZE)
+
+        group_start = self._dir_slot_offset(dir_head, chain, existing_count)
+        short_offset = self._dir_slot_offset(
+            dir_head, chain, existing_count + new_len - 1,
+        )
+        lfn_offsets = [
+            self._dir_slot_offset(
+                dir_head, chain, existing_count + k,
+            )
+            for k in range(new_len - 1)
+        ]
+        return {
+            "group_start_offset": group_start,
+            "short_offset": short_offset,
+            "lfn_offsets": lfn_offsets,
+            "dir_chain": list(chain),
+        }
+
+    # ------------------------------------------------------------------
     # Cluster chain manipulation
     # ------------------------------------------------------------------
     def _chain_head_owner_entry(self, head_cluster: int) -> Optional[Entry]:
@@ -318,19 +503,33 @@ class FatEditor:
             self.patch_first_cluster(entry.entry_offset, dst)
             entry.first_cluster = dst
             if entry.is_dir:
-                # every slot inside this directory (its own "."/".." and all
-                # child entries) travels with the cluster payload, so all the
-                # cached absolute byte offsets shift by the same delta
-                delta = self.geo.cluster_offset(dst) - self.geo.cluster_offset(src)
-                entry.dot_offset += delta
-                entry.dotdot_offset += delta
+                # Every slot inside this directory travels with the cluster
+                # payload. A directory chain may span several clusters, so only
+                # offsets that actually live in the moved cluster shift by the
+                # relocation delta.
+                src_start = self.geo.cluster_offset(src)
+                delta = self.geo.cluster_offset(dst) - src_start
+                src_end = src_start + self.geo.bytes_per_cluster
+
+                def _shift(off: Optional[int]) -> Optional[int]:
+                    if off is None:
+                        return None
+                    return off + delta if src_start <= off < src_end else off
+
+                entry.dot_offset = _shift(entry.dot_offset)
+                entry.dotdot_offset = _shift(entry.dotdot_offset)
                 # "." inside the moved directory points at the new head
-                self.patch_first_cluster(entry.dot_offset, dst)
+                if entry.dot_offset is not None:
+                    self.patch_first_cluster(entry.dot_offset, dst)
                 for child in entry.children:
-                    child.entry_offset += delta
+                    child.entry_offset = _shift(child.entry_offset)
+                    child.lfn_offsets = [
+                        _shift(o) for o in child.lfn_offsets
+                    ]
                     if child.is_dir:
                         # child subdirectory's ".." points at this new head
                         if child.dotdot_offset is not None:
+                            child.dotdot_offset = _shift(child.dotdot_offset)
                             self.patch_first_cluster(child.dotdot_offset, dst)
         else:
             self.patch_fat(pred, dst)
@@ -526,102 +725,48 @@ class FatEditor:
 
     def resolve_dir_head(self, components: list[str]) -> int:
         """Resolve a path of existing directory components to a chain head."""
-        head = 0
-        entries = self.parsed.root_entries
-        for comp in components:
-            match = next(
-                (e for e in entries
-                 if not e.is_volume_label and e.name == comp.upper()),
-                None,
-            )
-            if match is None:
-                raise NotFoundError(f"directory {comp!r} not found")
-            if not match.is_dir:
-                raise DirectoryError(f"{comp!r} is not a directory")
-            head = match.first_cluster
-            entries = match.children
-        return head
+        parent = self.resolve_dir_entry(components)
+        return parent.first_cluster if parent is not None else 0
 
     def delete_entry(self, components: list[str]) -> None:
-        parent_components = components[:-1]
-        name11 = G.encode_name(components[-1])
-        dir_head = self.resolve_dir_head(parent_components)
-        offset = self.find_entry_offset(name11, dir_head)
-        self.f.seek(offset)
-        raw = self.f.read(DIR_ENTRY_SIZE)
-        attr = raw[DIR_ATTR]
-        head = struct.unpack_from("<H", raw, DIR_FST_CLUS_LO)[0]
-        if attr & ATTR_DIRECTORY:
-            # refuse non-empty directories (they still contain entries)
-            entry = next(
-                (e for e in self.parsed.all_entries
-                 if e.entry_offset == offset),
-                None,
-            )
-            if entry is not None and any(
-                not c.is_volume_label for c in entry.children
-            ):
-                raise DirectoryError(
-                    f"directory {components[-1]!r} is not empty",
-                )
-        if head != 0:
-            self.free_chain(head)
-        self.f.seek(offset)
-        self.f.write(bytes([DELETED_FLAG]) + raw[1:])
+        """Delete a file or an empty directory.
 
-    def write_file(
-        self,
-        components: list[str],
-        reader: Callable[[int], bytes],
-        size: int,
-        contiguous: bool,
-    ) -> dict:
-        """Create or overwrite a file, streaming its content from ``reader``.
-
-        ``reader(n)`` returns up to ``n`` bytes (empty bytes at EOF). When an
-        overwrite happens the old clusters are released first; the combined
-        free space is therefore always enough, and online compaction creates a
-        contiguous run when fragmentation would otherwise block it.
+        The 8.3 slot *and* every associated VFAT ``0x0F`` slot are marked
+        deleted (first byte ``0xE5``); the whole cluster chain is released.
         """
-        if size < 0:
-            raise NameError("negative file size")
-        name11 = G.encode_name(components[-1])
-        dir_head = self.resolve_dir_head(components[:-1])
-
-        # reject duplicate names other than the overwritten target
-        for _off, raw in self._dir_slot_offsets(dir_head):
-            if raw[DIR_NAME] in (LAST_ENTRY_ORD, DELETED_FLAG):
-                continue
-            if raw[DIR_NAME:DIR_NAME + 11] == name11:
-                if raw[DIR_ATTR] & ATTR_DIRECTORY:
-                    raise ConflictError(
-                        f"{components[-1]!r} exists as a directory",
-                    )
-                break
-
-        existing_offset: Optional[int] = None
-        existing_head = 0
-        existing_entry: Optional[Entry] = None
-        try:
-            existing_offset = self.find_entry_offset(name11, dir_head)
-            self.f.seek(existing_offset)
-            raw = self.f.read(DIR_ENTRY_SIZE)
-            existing_head = struct.unpack_from("<H", raw, DIR_FST_CLUS_LO)[0]
-        except NotFoundError:
-            pass
-        if existing_head:
-            existing_entry = self._entry_at_offset(existing_offset)
-            if existing_entry is not None:
-                self._detach_entry(existing_entry)
-            self.free_chain(existing_head)
-
-        n_clusters = (
-            (size + self.geo.bytes_per_cluster - 1) // self.geo.bytes_per_cluster
+        component = components[-1]
+        parent_entry = self.resolve_dir_entry(components[:-1])
+        dir_head = (
+            parent_entry.first_cluster if parent_entry is not None else 0
         )
-        chain = self.allocate(n_clusters, contiguous=contiguous)
-        head = chain[0] if chain else 0
+        entry = self.find_child_entry(dir_head, component)
+        if entry is None:
+            raise NotFoundError(f"path component {component!r} not found")
+        if entry.is_dir and any(
+            not c.is_volume_label for c in entry.children
+        ):
+            raise DirectoryError(
+                f"directory {component!r} is not empty",
+            )
+        if entry.first_cluster != 0:
+            self.free_chain(entry.first_cluster)
+        # Mark the short slot first, then the whole LFN chain, as deleted.
+        for offset in [entry.entry_offset] + list(entry.lfn_offsets):
+            self.f.seek(offset)
+            raw = self.f.read(DIR_ENTRY_SIZE)
+            if len(raw) != DIR_ENTRY_SIZE:
+                raise DirectoryError(
+                    f"short read while marking directory slot at offset {offset}",
+                    offset=offset,
+                )
+            self.f.seek(offset)
+            self.f.write(bytes([DELETED_FLAG]) + raw[1:])
 
-        # stream payload into the chain, one bounded chunk at a time
+    def _write_chain_payload(
+        self, chain: list[int], size: int,
+        reader: Callable[[int], bytes],
+    ) -> None:
+        """Zero every cluster of ``chain`` then stream ``size`` payload bytes."""
         remaining = size
         for cluster in chain:
             cluster_left = self.geo.bytes_per_cluster
@@ -644,43 +789,125 @@ class FatEditor:
                 self.f.write(buf)
                 cluster_left -= len(buf)
                 remaining -= len(buf)
-        # drain anything left? callers guarantee exactly `size` bytes; verify
         if remaining != 0:
             raise DirectoryError(
                 f"upload stream ended early: {remaining} byte(s) missing",
             )
 
-        slot_offset, _is_new = (
-            (existing_offset, False) if existing_offset is not None
-            else self.find_free_slot(dir_head)
+    def write_file(
+        self,
+        components: list[str],
+        reader: Callable[[int], bytes],
+        size: int,
+        contiguous: bool,
+    ) -> dict:
+        """Create or overwrite a file, streaming its content from ``reader``.
+
+        Name handling follows VFAT rules:
+
+        * a new pure upper-case 8.3 component writes a single short slot;
+        * every other legal name (<=255 UTF-16 code units) writes a reverse
+          ordered UTF-16LE ``0x0F`` chain plus a unique 8.3 short alias;
+        * overwriting a path that resolves to an existing entry keeps its
+          original long name, short alias and LFN chain (only clusters,
+          size and timestamps are refreshed);
+        * the target directory is tightened (deleted/empty slots reclaimed
+          into a dense prefix), extended with a cluster when needed and its
+          empty tail clusters are recycled before/after allocation as
+          required.
+
+        When an overwrite happens the old clusters are released first; the
+        combined free space (including directory expansion/shrink effects)
+        is therefore accounted, and online compaction creates a contiguous
+        data run when ``contiguous`` is requested.
+        """
+        if size < 0:
+            raise NameError("negative file size")
+        component = components[-1]
+        parent_entry = self.resolve_dir_entry(components[:-1])
+        dir_head = (
+            parent_entry.first_cluster if parent_entry is not None else 0
         )
         dos_time, dos_date = self._dos_now()
-        self.patch_directory_entry(
-            slot_offset, name11, ATTR_ARCHIVE, head, size, dos_time, dos_date,
+
+        existing = self.find_child_entry(dir_head, component)
+        if existing is not None and existing.is_dir:
+            raise ConflictError(
+                f"{component!r} exists as a directory",
+            )
+
+        n_clusters = (
+            (size + self.geo.bytes_per_cluster - 1)
+            // self.geo.bytes_per_cluster
         )
+
+        if existing is not None:
+            # Overwrite: preserve the stored long/short names and LFN chain.
+            name_field = existing.name_field
+            old_head = existing.first_cluster
+            if old_head:
+                self._detach_entry(existing)
+                self.free_chain(old_head)
+            chain = self.allocate(n_clusters, contiguous=contiguous)
+            head = chain[0] if chain else 0
+            self._write_chain_payload(chain, size, reader)
+            # A contiguous allocation may have relocated the containing
+            # directory cluster; relocate the short slot from the live image.
+            current_head = (
+                parent_entry.first_cluster if parent_entry is not None else 0
+            )
+            short_offset = self.find_entry_offset(name_field, current_head)
+            self.patch_directory_entry(
+                short_offset, name_field, ATTR_ARCHIVE, head, size,
+                dos_time, dos_date,
+            )
+            return {
+                "name": existing.display_name,
+                "short_name": existing.short_name,
+                "first_cluster": head,
+                "size": size,
+                "clusters": n_clusters,
+                "contiguous": contiguous,
+                "lfn": existing.long_name is not None,
+            }
+
+        # New item: decide 8.3-only vs LFN chain + unique short alias.
+        plan = LFN.plan_name(component, self.namespace_keys(dir_head))
+        chain = self.allocate(n_clusters, contiguous=contiguous)
+        head = chain[0] if chain else 0
+        self._write_chain_payload(chain, size, reader)
+
+        short_raw = self.build_short_entry_bytes(
+            plan.short_field, ATTR_ARCHIVE, head, size, dos_time, dos_date,
+        )
+        group_slots = list(plan.lfn_slots) + [short_raw]
+        self.install_entry_group(dir_head, group_slots)
         return {
-            "name": G.decode_name(name11),
+            "name": plan.long_name if plan.long_name is not None
+            else plan.short_name,
+            "short_name": plan.short_name,
             "first_cluster": head,
             "size": size,
             "clusters": n_clusters,
             "contiguous": contiguous,
+            "lfn": plan.long_name is not None,
         }
 
     def create_directory(self, components: list[str]) -> int:
-        name11 = G.encode_name(components[-1])
-        dir_head = self.resolve_dir_head(components[:-1])
-        try:
-            self.find_entry_offset(name11, dir_head)
-            raise ConflictError(f"{components[-1]!r} already exists")
-        except NotFoundError:
-            pass
+        """Create a directory, supporting VFAT long names like file writes."""
+        component = components[-1]
+        parent_entry = self.resolve_dir_entry(components[:-1])
+        dir_head = (
+            parent_entry.first_cluster if parent_entry is not None else 0
+        )
+        if self.find_child_entry(dir_head, component) is not None:
+            raise ConflictError(f"{component!r} already exists")
+
+        plan = LFN.plan_name(component, self.namespace_keys(dir_head))
         chain = self.allocate(1, contiguous=False)
         head = chain[0]
-        slot_offset, _ = self.find_free_slot(dir_head)
         dos_time, dos_date = self._dos_now()
-        self.patch_directory_entry(
-            slot_offset, name11, ATTR_DIRECTORY, head, 0, dos_time, dos_date,
-        )
+
         # fresh cluster content: "." then ".." then terminator
         off = self.geo.cluster_offset(head)
         dot = bytearray(DIR_ENTRY_SIZE)
@@ -697,6 +924,12 @@ class FatEditor:
         struct.pack_into("<H", dotdot, DIR_WRT_DATE, dos_date)
         self.f.seek(off)
         self.f.write(bytes(dot) + bytes(dotdot) + b"\x00" * DIR_ENTRY_SIZE)
+
+        short_raw = self.build_short_entry_bytes(
+            plan.short_field, ATTR_DIRECTORY, head, 0, dos_time, dos_date,
+        )
+        group_slots = list(plan.lfn_slots) + [short_raw]
+        self.install_entry_group(dir_head, group_slots)
         return head
 
     # ------------------------------------------------------------------

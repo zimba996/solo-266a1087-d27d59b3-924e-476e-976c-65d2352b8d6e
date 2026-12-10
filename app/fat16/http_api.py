@@ -9,7 +9,7 @@ import re
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from . import geometry as G
 from .editor import COPY_CHUNK
@@ -50,6 +50,11 @@ class ApiHandler(BaseHTTPRequestHandler):
     def query(self) -> dict[str, str]:
         q = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
         return {k: v[-1] for k, v in q.items()}
+
+    def decoded_path(self) -> str:
+        """Percent-decode the request path (UTF-8) for VFAT long names."""
+        return unquote(urlsplit(self.path).path, encoding="utf-8",
+                       errors="replace")
 
     def read_body_stream(self):
         return self.rfile
@@ -121,7 +126,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     # GET routes
     # ------------------------------------------------------------------
     def _route_get(self) -> None:
-        parts = [p for p in urlsplit(self.path).path.split("/") if p]
+        path = self.decoded_path()
+        parts = [p for p in path.split("/") if p]
         # /health
         if parts == ["health"]:
             self.send_json(HTTPStatus.OK, {"status": "ok"})
@@ -158,7 +164,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._handle_export(parts[1])
             return
         # /disks/{name}/files/...
-        m = FILE_PATH_RE.match(urlsplit(self.path).path)
+        m = FILE_PATH_RE.match(path)
         if m and m.group("rest"):
             self._handle_read_file(m.group("disk"), m.group("rest")[1:])
             return
@@ -234,17 +240,19 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
             return
         want_hash = self.query().get("sha256") == "1"
-        h, parsed = self.store.parse(name)
+        h = self.store.handle(name)
         with h.lock.read_lock():
-            entry = parsed.resolve(components)
-            if entry.is_dir:
-                self.send_raw_error(
-                    HTTPStatus.BAD_REQUEST, "not_a_file",
-                    f"{'/'.join(components)} is a directory",
-                )
-                return
+            # Parse and stream against one read-locked snapshot so a writer
+            # committing concurrently can never change the clusters we read.
             editor = self._read_only_editor(h)
             try:
+                entry = editor.parsed.resolve(components)
+                if entry.is_dir:
+                    self.send_raw_error(
+                        HTTPStatus.BAD_REQUEST, "not_a_file",
+                        f"{'/'.join(components)} is a directory",
+                    )
+                    return
                 digest = hashlib.sha256()
                 self.send_response(HTTPStatus.OK)
                 self.send_header("Content-Type", "application/octet-stream")
@@ -280,7 +288,8 @@ class ApiHandler(BaseHTTPRequestHandler):
     # POST routes
     # ------------------------------------------------------------------
     def _route_post(self) -> None:
-        parts = [p for p in urlsplit(self.path).path.split("/") if p]
+        path = self.decoded_path()
+        parts = [p for p in path.split("/") if p]
         # /disks/{name}/import
         if len(parts) == 3 and parts[0] == "disks" and parts[2] == "import":
             self._handle_import(parts[1])
@@ -295,7 +304,7 @@ class ApiHandler(BaseHTTPRequestHandler):
             self._handle_mkdir(parts[1], "/".join(parts[3:]))
             return
         # /disks/{name}/files/...
-        m = FILE_PATH_RE.match(urlsplit(self.path).path)
+        m = FILE_PATH_RE.match(path)
         if m and m.group("rest"):
             self._handle_write_file(m.group("disk"), m.group("rest")[1:])
             return
@@ -315,8 +324,9 @@ class ApiHandler(BaseHTTPRequestHandler):
         self.send_json(HTTPStatus.CREATED, result)
 
     def _handle_compact(self, name: str) -> None:
-        h, editor, parsed = self.store.open_editor(name)
+        h = self.store.handle(name)
         with h.lock.write_lock():
+            _h, editor, parsed = self.store.open_editor(name)
             try:
                 editor.begin()
                 before = parsed.stats()
@@ -335,8 +345,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_REQUEST, "bad_request", "directory path required",
             )
             return
-        h, editor, parsed = self.store.open_editor(name)
+        h = self.store.handle(name)
         with h.lock.write_lock():
+            _h, editor, parsed = self.store.open_editor(name)
             try:
                 editor.begin()
                 head = editor.create_directory(components)
@@ -364,8 +375,9 @@ class ApiHandler(BaseHTTPRequestHandler):
             )
             return
         contiguous = self.query().get("contiguous") == "1"
-        h, editor, parsed = self.store.open_editor(name)
+        h = self.store.handle(name)
         with h.lock.write_lock():
+            _h, editor, parsed = self.store.open_editor(name)
             try:
                 editor.begin()
                 reader = self._LimitedReader(self.rfile, length)
@@ -391,12 +403,13 @@ class ApiHandler(BaseHTTPRequestHandler):
     # DELETE routes
     # ------------------------------------------------------------------
     def _route_delete(self) -> None:
-        parts = [p for p in urlsplit(self.path).path.split("/") if p]
+        path = self.decoded_path()
+        parts = [p for p in path.split("/") if p]
         if len(parts) == 2 and parts[0] == "disks":
             self.store.delete_disk(parts[1])
             self.send_json(HTTPStatus.OK, {"deleted": parts[1]})
             return
-        m = FILE_PATH_RE.match(urlsplit(self.path).path)
+        m = FILE_PATH_RE.match(path)
         if m and m.group("rest"):
             self._handle_delete_file(m.group("disk"), m.group("rest")[1:])
             return
@@ -409,8 +422,9 @@ class ApiHandler(BaseHTTPRequestHandler):
                 HTTPStatus.BAD_REQUEST, "bad_request", "file path required",
             )
             return
-        h, editor, parsed = self.store.open_editor(name)
+        h = self.store.handle(name)
         with h.lock.write_lock():
+            _h, editor, parsed = self.store.open_editor(name)
             try:
                 editor.begin()
                 editor.delete_entry(components)

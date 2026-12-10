@@ -5,7 +5,7 @@
       "error": "invalid_signature",
       "offset": 510
     },
-    "sha256": "d8631a6d20fcbedda8cbccdf512ca2adad112f158ad4096934a3fec54213be6c",
+    "sha256": "bda4b35ee5ac1ca6432e6a1a6d7709e2db712f4135004cf1bd853b6ece68011e",
     "size": 8388608,
     "valid": false,
     "validation": "rejected"
@@ -16,7 +16,7 @@
       "error": "invalid_bpb",
       "offset": 11
     },
-    "sha256": "1b5177865977c66f42ddf456dcc01abccb20d3ded0bbae77f117968fe6d79d2c",
+    "sha256": "20626545046b13b791b52ee3935f82738cf8538e13bbabb14c8ad397e2518f98",
     "size": 8388608,
     "valid": false,
     "validation": "rejected"
@@ -27,7 +27,7 @@
       "error": "truncated_image",
       "offset": 8388095
     },
-    "sha256": "2e02dd817317365289dde1e7b10418e95f76be7e0517f1a32882034e5c2982ce",
+    "sha256": "09fc5074d06992075e7e96417d26cf60a96eb17c27ddb65dabb65374b6c75121",
     "size": 8388095,
     "valid": false,
     "validation": "rejected"
@@ -39,7 +39,7 @@
       "error": "fat_mismatch",
       "offset": 16906
     },
-    "sha256": "24778d0e7dcc3c6635745df10779d3b335cd3e408e9e1b1efd3162acc094314a",
+    "sha256": "f5eccfaf30edbc807e17da33e122b9fd961a5ec8fcd881dd683ad840241a432a",
     "size": 8388608,
     "valid": false,
     "validation": "rejected"
@@ -50,7 +50,7 @@
       "detail": "cluster chain loops at cluster 2",
       "error": "bad_cluster_chain"
     },
-    "sha256": "c9d69e894a1445cfbc6e7150178ddb72b87fcfdd60552249266ea77a5883456a",
+    "sha256": "006c9c72c3a9609219cddfe6e8a13408a2cbc6302bfdf8da45d7246505de1412",
     "size": 8388608,
     "valid": false,
     "validation": "rejected"
@@ -61,7 +61,7 @@
       "detail": "directory cluster 5 is reachable from two parents (directory graph contains a cycle)",
       "error": "directory_cycle"
     },
-    "sha256": "99a5aeab46cf2bd70086e683e82d98154286719c9838a8bef69a90e7afa94895",
+    "sha256": "e37ca08b3b47090293611d568b16b22c6b7e0d45b41400edbd3b02c194853689",
     "size": 8388608,
     "valid": false,
     "validation": "rejected"
@@ -72,7 +72,7 @@
       "detail": "FAT points to cluster 8194 outside the data region",
       "error": "bad_cluster_reference"
     },
-    "sha256": "4231da171cc93e515cdba9182a9c6e7613797e39b4a9d740c862c60baed0e254",
+    "sha256": "896e23b1ba78deebcf24fcca9ff7e9775c9b5d13bdd8c8606f5af742218ba183",
     "size": 8388608,
     "valid": false,
     "validation": "rejected"
@@ -83,7 +83,7 @@
       "detail": "cluster 3 is shared between 'ALPHA.TXT' and 'BETA.BIN'",
       "error": "cross_linked_cluster"
     },
-    "sha256": "37dad1078bef8b60e8c73fe785639c6d431dac39acff1e22246664c931432d89",
+    "sha256": "1c65fa43d9e7f3c1e5ef508887273d4e7ac525c72dc4060c3008d3ca2c144e59",
     "size": 8388608,
     "valid": false,
     "validation": "rejected"
@@ -94,7 +94,7 @@
       "detail": "1 orphan cluster(s) with no directory entry; first is cluster 8",
       "error": "orphan_cluster"
     },
-    "sha256": "9ce3df45fc93702d26807ce97e63d54d097ba07737a3ad5cdb4d27cf6bb15819",
+    "sha256": "fa7f7e2c37b3edce624a57de9a074bc2f51915887c9b1897f142e33778d2500c",
     "size": 8388608,
     "valid": false,
     "validation": "rejected"
@@ -106,7 +106,7 @@
       "error": "bad_directory_entry",
       "offset": 52794
     },
-    "sha256": "e5862c43fcf3b7130e2cb548fbfca721062a3797cf676de4dd333cfb68a4454b",
+    "sha256": "1c73e9e8d1579c2ea4ddee4bf56ca415ca543283efddba3ba183c0a871a3ba8f",
     "size": 8388608,
     "valid": false,
     "validation": "rejected"
@@ -117,7 +117,7 @@
       "detail": "file 'ALPHA.TXT' size 12338 needs 13 cluster(s) but its FAT chain has 3",
       "error": "length_cluster_mismatch"
     },
-    "sha256": "f7ca8bd4bea605f6e46af0a55416dbe1975bed6c55c6653751db5d258abbf773",
+    "sha256": "b3b1bd8abead882f529b988d06656d939b75d3a108bbb3842dd12715bac55bc7",
     "size": 8388608,
     "valid": false,
     "validation": "rejected"
@@ -128,7 +128,7 @@
       "detail": "cluster 2 chains into a bad-cluster marker",
       "error": "bad_cluster_reference"
     },
-    "sha256": "101c60278e8e1822b84b1e60189e803c35f1c9eb0db5b1473457021a44d09947",
+    "sha256": "706acc400181d0d9d9ae82d80fcf23fccabc20b4ffbec4124d7e3ce6c52396c0",
     "size": 8388608,
     "valid": false,
     "validation": "rejected"
@@ -139,13 +139,134 @@
       "detail": "only 1999 data clusters: FAT16 requires at least 4085 (smaller volumes are FAT12)",
       "error": "bad_cluster_chain"
     },
-    "sha256": "c2aa910eeabb1a68a4fdd98bf0d4c143b24c701070519783ccd8339163eca601",
+    "sha256": "8fff3e95ce1632529d8c0e223d32d37afa09c0c638c341c73953908126683bed",
     "size": 1048576,
     "valid": false,
     "validation": "rejected"
   },
+  "bad-14-lfn-orphan.img": {
+    "error": {
+      "detail": "orphan or disordered 0x0F chain: LFN run is not followed by its live 8.3 entry",
+      "error": "bad_directory_entry",
+      "offset": 33408
+    },
+    "sha256": "b56282571f7b8c40a935f5d6027fb113b4d71d62b1f23c3fa32a5dc1f746ce82",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-15-lfn-order.img": {
+    "error": {
+      "detail": "LFN chain leader sequence byte must be 0x42 (0x40|2), got 0x41",
+      "error": "bad_directory_entry",
+      "offset": 33344
+    },
+    "sha256": "059fc731dafbca810248bb5232b72e402b1e7f1262e8a7b9567895d21d401425",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-16-lfn-checksum.img": {
+    "error": {
+      "detail": "LFN checksum 0xBE does not match short name b'WELCOM~1TXT' checksum 0x41",
+      "error": "bad_directory_entry",
+      "offset": 33357
+    },
+    "sha256": "36f3b1d838ae0c2bbb6af1f6cd151b34bf39bee01ea91f05253c595babb6345d",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-17-lfn-type.img": {
+    "error": {
+      "detail": "LFN type field must be 0x00, got 0x01",
+      "error": "bad_directory_entry",
+      "offset": 33356
+    },
+    "sha256": "6d278cc2423f07b57d52463cf5445c5a2e7b2db91f81872dc283a70225e2be18",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-18-lfn-bad-utf16.img": {
+    "error": {
+      "detail": "LFN contains an unpaired high surrogate in UTF-16 data",
+      "error": "bad_directory_entry",
+      "offset": 33344
+    },
+    "sha256": "0dbcaeb2afd82482c2e2b4b3ad60b6c766093da81d6c20906945a3d447e9c18c",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-19-lfn-padding.img": {
+    "error": {
+      "detail": "LFN padding after the NUL terminator must be 0xFFFF",
+      "error": "bad_directory_entry",
+      "offset": 33628
+    },
+    "sha256": "6617a4a11fe685e27d85df4081aa12af428894b446f9af5850f50ccc018d61ad",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-20-lfn-illegal-char.img": {
+    "error": {
+      "detail": "character '\"' is forbidden in a VFAT file name",
+      "error": "bad_directory_entry",
+      "offset": 33344
+    },
+    "sha256": "6e28b5d617e88c62550c9e53ad79275cbf8a6482ab27c4381486910bfa95b9bd",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-21-lfn-trailing-dot.img": {
+    "error": {
+      "detail": "VFAT file names must not end with a dot or a space",
+      "error": "bad_directory_entry",
+      "offset": 33600
+    },
+    "sha256": "3c9c066601490188cda2690299e868fe54293132b0f1a0b5f7689b6235e3daf0",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-22-lfn-duplicate.img": {
+    "error": {
+      "detail": "duplicate name 'DUPNAME.TXT' in directory /: long/short names collide (first slot at offset 33312)",
+      "error": "bad_directory_entry",
+      "offset": 33376
+    },
+    "sha256": "ade7a15446d1b0eaed7c15416a145ecd24a39280f83aea4401f8de3cfff192dd",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-23-lfn-firstcluster.img": {
+    "error": {
+      "cluster": 8194,
+      "detail": "chain head 8194 is outside data clusters 2..8144",
+      "error": "bad_cluster_reference"
+    },
+    "sha256": "5874bf5abe0a2f77e72454eb359984c5405305f2021cba98fb0ada2a34aea916",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
+  "bad-24-lfn-trailing-space.img": {
+    "error": {
+      "detail": "VFAT file names must not end with a dot or a space",
+      "error": "bad_directory_entry",
+      "offset": 33600
+    },
+    "sha256": "82fdc051e0f6f543f9779c68bbba845a8a74981562762feec188f70b8d85a8b5",
+    "size": 8388608,
+    "valid": false,
+    "validation": "rejected"
+  },
   "valid-fragmented.img": {
-    "sha256": "c06bd66c5ec03e34f6a4bdc315965ad62275128a9fc3ad7b5a0acdc9b2609f05",
+    "sha256": "cf51c62ab2a102897ef641343ca30f7815365c55cb29921c7e882f7b5d29c360",
     "size": 8388608,
     "stats": {
       "bad_clusters": 0,
@@ -159,7 +280,7 @@
     "validation": "accepted"
   },
   "valid-small.img": {
-    "sha256": "ebf3a800163fe5d4aff64f78bb6adc4483b3c3ecc2560be188ba5ca9b08ee446",
+    "sha256": "f07828661c3032517c1f0cd6236f64c504a6c6f2376dffda1dec50c52f6a6a44",
     "size": 8388608,
     "stats": {
       "bad_clusters": 0,
@@ -168,6 +289,34 @@
       "largest_contiguous_free": 8137,
       "total_clusters": 8143,
       "used_clusters": 6
+    },
+    "valid": true,
+    "validation": "accepted"
+  },
+  "valid-vfat-scattered.img": {
+    "sha256": "7de7ad95f561e3f83a9c9cf60fc5737d6eafe33177a6698e57060a81653df5ba",
+    "size": 8388608,
+    "stats": {
+      "bad_clusters": 0,
+      "bytes_per_cluster": 1024,
+      "free_clusters": 8132,
+      "largest_contiguous_free": 8132,
+      "total_clusters": 8143,
+      "used_clusters": 11
+    },
+    "valid": true,
+    "validation": "accepted"
+  },
+  "valid-vfat.img": {
+    "sha256": "84b10781bac8607f098a30d1c91d22cdbf59a6b1c5cdad57893154a831e414b0",
+    "size": 8388608,
+    "stats": {
+      "bad_clusters": 0,
+      "bytes_per_cluster": 1024,
+      "free_clusters": 8126,
+      "largest_contiguous_free": 8126,
+      "total_clusters": 8143,
+      "used_clusters": 17
     },
     "valid": true,
     "validation": "accepted"

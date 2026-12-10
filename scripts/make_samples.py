@@ -17,6 +17,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.fat16 import geometry as G
+from app.fat16 import lfn as LFN
 from app.fat16.builder import ImageBuilder
 from app.fat16.errors import FatError
 from app.fat16.geometry import (
@@ -25,6 +26,7 @@ from app.fat16.geometry import (
     BPB_NUM_FATS,
     DIR_ATTR,
     DIR_FILE_SIZE,
+    DIR_FST_CLUS_HI,
     DIR_FST_CLUS_LO,
     DIR_NAME,
     DIR_ENTRY_SIZE,
@@ -332,9 +334,296 @@ def sample_fat12_sized() -> bytes:
     return b.build()
 
 
+# ---------------------------------------------------------------------------
+# VFAT long-name samples
+# ---------------------------------------------------------------------------
+def _sf(alias: str) -> bytes:
+    """Encode an 8.3 alias to the exact 11-byte directory name field."""
+    return G.encode_name(alias)
+
+
+def build_vfat_valid() -> bytes:
+    """A legal FAT16/VFAT disk exercising every long-name shape.
+
+    Mixed case preserved in LFN chains, spaces, multiple dots, Unicode, a
+    255-code-unit maximum name, case-only 8.3 variation and an LFN directory.
+    """
+    b = ImageBuilder(TOTAL_SECTORS, BPS, SPC, volume_label="VFATDISK")
+    # pure upper-case 8.3 -> single short slot only
+    b.add_file(_sf("README.TXT"), b"VFAT sample readme\n" * 20)
+    # classic long names with generated tilde aliases
+    b.add_file(_sf("WELCOM~1.TXT"), _payload("vfat-welcome", 3000),
+               long_name="Welcome To VFAT.txt")
+    b.add_file(_sf("QUARTE~1.CSV"), _payload("vfat-report", 4096),
+               long_name="quarterly.report.2026.csv")
+    b.add_file(_sf("UNICOD~1.TXT"), "unicode 文档内容\n".encode("utf-8") * 8,
+               long_name="文档资料.txt")
+    # mixed-case name that still folds to a legal 8.3 field: the short
+    # entry is NOT a tilde alias, the LFN only preserves the original case.
+    b.add_file(_sf("NOTES.TXT"), _payload("vfat-notes", 1200),
+               long_name="Notes.TXT")
+    # maximum legal length: 255 UTF-16 code units -> 20 LFN slots + short
+    max_name = "A" * 251 + ".TXT"
+    assert len(max_name.encode("utf-16-le")) // 2 == 255
+    b.add_file(_sf("AAAAAA~1.TXT"), _payload("vfat-maxname", 500),
+               long_name=max_name)
+    # an LFN-backed subdirectory containing both long and plain entries
+    sub = b.add_directory(_sf("LONGDI~1"), long_name="Long Dir Name")
+    b.add_file(_sf("INSIDE~1.DAT"), _payload("vfat-inside", b.bpc * 2 + 77),
+               parent_head=sub, long_name="Inside Long File.dat")
+    b.add_file(_sf("PLAIN.TXT"), b"plain inside long dir\n" * 10,
+               parent_head=sub)
+    image = b.build()
+    from io import BytesIO
+    parsed = parse_image(BytesIO(image), len(image))
+    tree = parsed.tree()
+    root_names = [c["name"] for c in tree["children"]]
+    assert "Welcome To VFAT.txt" in root_names
+    assert "文档资料.txt" in root_names
+    assert "Notes.TXT" in root_names
+    assert any(c["name"] == "Long Dir Name" for c in tree["children"])
+    return image
+
+
+def _short_slot(b: ImageBuilder, name11: bytes, attr: int, head: int,
+                size: int) -> bytes:
+    item = {"name": name11, "attr": attr, "head": head, "size": size}
+    return b._entry_bytes(item)
+
+
+def build_vfat_scattered() -> bytes:
+    """Valid single-cluster subdirectory with scattered deleted slots.
+
+    The ``CHURN`` directory fills its 32 slots (1 KiB cluster) with dot/dotdot,
+    six live plain files, four LFN groups and isolated 0xE5 holes (including
+    an adjacent pair at the tail). A long-name write into this directory must
+    tighten the slots (and/or extend the chain) rather than fail with a
+    contiguous-slot allocation error.
+    """
+    b = ImageBuilder(TOTAL_SECTORS, BPS, SPC, volume_label="CHURNDISK")
+    churn = b.add_directory(b"CHURN      ")  # allocates one 1 KiB cluster
+    # allocate one cluster per live plain file and give them payloads
+    keeps: list[int] = []
+    for i in range(6):
+        head = b.allocate_contiguous(1)[0]
+        keeps.append(head)
+        b._write_chain_data([head], _payload(f"churn-keep{i}", 100 + i * 17))
+    # allocate clusters for the four LFN-backed files
+    lfn_files = [
+        ("Scattered Long Name One.txt", _sf("SCATTE~1.TXT"), 300),
+        ("Long.txt", _sf("LONG.TXT"), 200),
+        ("Another Very Long File Name.dat", _sf("ANOTHE~1.DAT"), 400),
+        ("MixCaseName.TXT", _sf("MIXCAS~1.TXT"), 250),
+    ]
+    lfn_heads: list[int] = []
+    for _name, _field, size in lfn_files:
+        head = b.allocate_contiguous(1)[0]
+        lfn_heads.append(head)
+        b._write_chain_data([head], _payload(f"churn-lfn-{len(lfn_heads)}", size))
+
+    image = bytearray(b.build())
+    cluster_off = b.cluster_offset(churn)
+    cluster = bytearray(b.bpc)
+    spc_slots = b.bpc // DIR_ENTRY_SIZE  # 32
+
+    def put(slot: int, data: bytes) -> None:
+        assert len(data) == DIR_ENTRY_SIZE
+        cluster[slot * DIR_ENTRY_SIZE:(slot + 1) * DIR_ENTRY_SIZE] = data
+
+    def deleted(slot: int) -> None:
+        put(slot, bytes([0xE5]) + b"\x00" * (DIR_ENTRY_SIZE - 1))
+
+    # slot 0/1: "." / ".."
+    put(0, _short_slot(b, b".          ", DIR_ATTR | 0x10, churn, 0))
+    put(1, _short_slot(b, b"..         ", DIR_ATTR | 0x10, 0, 0))
+    # slot 2: KEEP0
+    put(2, _short_slot(b, _sf("KEEP00.TXT"), 0x20, keeps[0], 100))
+    deleted(3)
+    # slots 4..7: LFN group A (3 LFN + short)
+    a_slots = LFN.encode_lfn_chain(lfn_files[0][0], lfn_files[0][1])
+    for k, s in enumerate(a_slots):
+        put(4 + k, s)
+    put(4 + len(a_slots), _short_slot(
+        b, lfn_files[0][1], 0x20, lfn_heads[0], lfn_files[0][2]))
+    deleted(8)
+    put(9, _short_slot(b, _sf("KEEP01.TXT"), 0x20, keeps[1], 117))
+    deleted(10)
+    # slots 11..12: case-only LFN B ("Long.txt" -> short LONG.TXT)
+    b_slots = LFN.encode_lfn_chain(lfn_files[1][0], lfn_files[1][1])
+    put(11, b_slots[0])
+    put(12, _short_slot(b, lfn_files[1][1], 0x20, lfn_heads[1], 200))
+    deleted(13)
+    put(14, _short_slot(b, _sf("KEEP02.TXT"), 0x20, keeps[2], 134))
+    deleted(15)
+    # slots 16..19: LFN group C
+    c_slots = LFN.encode_lfn_chain(lfn_files[2][0], lfn_files[2][1])
+    for k, s in enumerate(c_slots):
+        put(16 + k, s)
+    put(16 + len(c_slots), _short_slot(
+        b, lfn_files[2][1], 0x20, lfn_heads[2], lfn_files[2][2]))
+    deleted(20)
+    put(21, _short_slot(b, _sf("KEEP03.TXT"), 0x20, keeps[3], 151))
+    deleted(22)
+    # slots 23..25: LFN group D (2 LFN + short)
+    d_slots = LFN.encode_lfn_chain(lfn_files[3][0], lfn_files[3][1])
+    for k, s in enumerate(d_slots):
+        put(23 + k, s)
+    put(23 + len(d_slots), _short_slot(
+        b, lfn_files[3][1], 0x20, lfn_heads[3], lfn_files[3][2]))
+    deleted(26)
+    put(27, _short_slot(b, _sf("KEEP04.TXT"), 0x20, keeps[4], 168))
+    deleted(28)
+    put(29, _short_slot(b, _sf("KEEP05.TXT"), 0x20, keeps[5], 185))
+    deleted(30)
+    deleted(31)
+    assert spc_slots == 32
+    image[cluster_off:cluster_off + b.bpc] = bytes(cluster)
+
+    from io import BytesIO
+    parsed = parse_image(BytesIO(bytes(image)), len(image))
+    churn_entry = parsed.resolve(["CHURN"])
+    names = [c.display_name for c in churn_entry.children]
+    assert "Scattered Long Name One.txt" in names
+    assert "Long.txt" in names
+    assert "Another Very Long File Name.dat" in names
+    assert "MixCaseName.TXT" in names
+    holes = sum(
+        1 for i in range(32)
+        if image[cluster_off + i * DIR_ENTRY_SIZE] == 0xE5
+    )
+    assert holes == 11, holes
+    return bytes(image)
+
+
+def _vfat_base_parsed() -> tuple[bytearray, object]:
+    image = bytearray(build_vfat_valid())
+    from io import BytesIO
+    parsed = parse_image(BytesIO(bytes(image)), len(image))
+    return image, parsed
+
+
+def _find_lfn_entry(parsed, long_name: str):
+    for e in parsed.all_entries:
+        if e.long_name == long_name:
+            return e
+    raise KeyError(long_name)
+
+
+def sample_bad_lfn_orphan() -> bytes:
+    # A live 0x0F chain whose companion short slot is deleted (0xE5): the
+    # run is orphaned and the validator must reject it with an offset.
+    image, parsed = _vfat_base_parsed()
+    entry = _find_lfn_entry(parsed, "Welcome To VFAT.txt")
+    image[entry.entry_offset] = 0xE5
+    return bytes(image)
+
+
+def sample_bad_lfn_order() -> bytes:
+    # Corrupt the leader sequence byte of a two-slot chain (0x42 -> 0x41).
+    image, parsed = _vfat_base_parsed()
+    entry = _find_lfn_entry(parsed, "Welcome To VFAT.txt")
+    off = entry.lfn_offsets[0]
+    assert image[off] == 0x42
+    image[off] = 0x41
+    return bytes(image)
+
+
+def sample_bad_lfn_checksum() -> bytes:
+    image, parsed = _vfat_base_parsed()
+    entry = _find_lfn_entry(parsed, "Welcome To VFAT.txt")
+    off = entry.lfn_offsets[0] + 13
+    image[off] ^= 0xFF
+    return bytes(image)
+
+
+def sample_bad_lfn_type() -> bytes:
+    image, parsed = _vfat_base_parsed()
+    entry = _find_lfn_entry(parsed, "Welcome To VFAT.txt")
+    off = entry.lfn_offsets[0] + 12
+    image[off] = 0x01
+    return bytes(image)
+
+
+def sample_bad_lfn_bad_utf16() -> bytes:
+    # Turn the first name unit of the leader slot into a lone high surrogate.
+    image, parsed = _vfat_base_parsed()
+    entry = _find_lfn_entry(parsed, "Welcome To VFAT.txt")
+    off = entry.lfn_offsets[0] + 1
+    image[off] = 0x00
+    image[off + 1] = 0xD8
+    return bytes(image)
+
+
+def sample_bad_lfn_padding() -> bytes:
+    # In the one-slot "Notes.TXT" chain, overwrite a 0xFFFF padding unit with
+    # an ordinary character after the NUL terminator.
+    image, parsed = _vfat_base_parsed()
+    entry = _find_lfn_entry(parsed, "Notes.TXT")
+    off = entry.lfn_offsets[0] + 28  # first unit of LFN_NAME3 (padding idx 10)
+    assert struct.unpack_from("<H", image, off)[0] == 0xFFFF
+    struct.pack_into("<H", image, off, 0x0041)
+    return bytes(image)
+
+
+def sample_bad_lfn_illegal_char() -> bytes:
+    # Replace the first long-name character 'W' with a forbidden '"'.
+    image, parsed = _vfat_base_parsed()
+    entry = _find_lfn_entry(parsed, "Welcome To VFAT.txt")
+    off = entry.lfn_offsets[0] + 1
+    image[off] = ord('"')
+    image[off + 1] = 0x00
+    return bytes(image)
+
+
+def sample_bad_lfn_trailing_dot() -> bytes:
+    # Change the final character of "Notes.TXT" to a dot -> trailing dot name.
+    image, parsed = _vfat_base_parsed()
+    entry = _find_lfn_entry(parsed, "Notes.TXT")
+    # last name unit (index 8) lives in Name2 region: offset +16 + (8-5)*2 = +22
+    off = entry.lfn_offsets[0] + 22
+    assert struct.unpack_from("<H", image, off)[0] == ord('T')
+    struct.pack_into("<H", image, off, ord('.'))
+    return bytes(image)
+
+
+def sample_bad_lfn_trailing_space() -> bytes:
+    # Same chain, but the final character becomes a space -> trailing space.
+    image, parsed = _vfat_base_parsed()
+    entry = _find_lfn_entry(parsed, "Notes.TXT")
+    off = entry.lfn_offsets[0] + 22
+    assert struct.unpack_from("<H", image, off)[0] == ord('T')
+    struct.pack_into("<H", image, off, ord(' '))
+    return bytes(image)
+
+
+def sample_bad_lfn_duplicate() -> bytes:
+    # Root already contains plain 8.3 DUPNAME.TXT; add an LFN entry whose
+    # long name folds to the same namespace key (the LFN checksum is computed
+    # against its own distinct short alias, so only the namespace collision
+    # is wrong).
+    b = ImageBuilder(TOTAL_SECTORS, BPS, SPC)
+    b.add_file(_sf("DUPNAME.TXT"), _payload("dup-plain", 200))
+    b.add_file(_sf("OTHER.TXT"), _payload("dup-lfn", 200),
+               long_name="DUPNAME.TXT")
+    return b.build()
+
+
+def sample_bad_lfn_firstcluster() -> bytes:
+    # Point an LFN-backed file's short entry at a cluster beyond the data
+    # region -> bad_cluster_reference carrying the cluster number.
+    image, parsed = _vfat_base_parsed()
+    entry = _find_lfn_entry(parsed, "Welcome To VFAT.txt")
+    bad_cluster = parsed.geo.max_cluster + 50
+    struct.pack_into("<H", image, entry.entry_offset + DIR_FST_CLUS_LO,
+                      bad_cluster)
+    return bytes(image)
+
+
 SAMPLES = {
     "valid-fragmented.img": build_fragmented_valid,
     "valid-small.img": build_small_valid,
+    "valid-vfat.img": build_vfat_valid,
+    "valid-vfat-scattered.img": build_vfat_scattered,
     "bad-01-signature.img": sample_bad_signature,
     "bad-02-bpb.img": sample_bad_bpb,
     "bad-03-truncated.img": sample_truncated,
@@ -348,6 +637,17 @@ SAMPLES = {
     "bad-11-length-mismatch.img": sample_length_mismatch,
     "bad-12-bad-marker-referenced.img": sample_bad_marker,
     "bad-13-fat12-sized.img": sample_fat12_sized,
+    "bad-14-lfn-orphan.img": sample_bad_lfn_orphan,
+    "bad-15-lfn-order.img": sample_bad_lfn_order,
+    "bad-16-lfn-checksum.img": sample_bad_lfn_checksum,
+    "bad-17-lfn-type.img": sample_bad_lfn_type,
+    "bad-18-lfn-bad-utf16.img": sample_bad_lfn_bad_utf16,
+    "bad-19-lfn-padding.img": sample_bad_lfn_padding,
+    "bad-20-lfn-illegal-char.img": sample_bad_lfn_illegal_char,
+    "bad-21-lfn-trailing-dot.img": sample_bad_lfn_trailing_dot,
+    "bad-22-lfn-duplicate.img": sample_bad_lfn_duplicate,
+    "bad-23-lfn-firstcluster.img": sample_bad_lfn_firstcluster,
+    "bad-24-lfn-trailing-space.img": sample_bad_lfn_trailing_space,
 }
 
 # Every bad sample must fail validation with this expected error code.
@@ -365,6 +665,17 @@ EXPECTED_BAD_CODES = {
     "bad-11-length-mismatch.img": "length_cluster_mismatch",
     "bad-12-bad-marker-referenced.img": "bad_cluster_reference",
     "bad-13-fat12-sized.img": "bad_cluster_chain",
+    "bad-14-lfn-orphan.img": "bad_directory_entry",
+    "bad-15-lfn-order.img": "bad_directory_entry",
+    "bad-16-lfn-checksum.img": "bad_directory_entry",
+    "bad-17-lfn-type.img": "bad_directory_entry",
+    "bad-18-lfn-bad-utf16.img": "bad_directory_entry",
+    "bad-19-lfn-padding.img": "bad_directory_entry",
+    "bad-20-lfn-illegal-char.img": "bad_directory_entry",
+    "bad-21-lfn-trailing-dot.img": "bad_directory_entry",
+    "bad-22-lfn-duplicate.img": "bad_directory_entry",
+    "bad-23-lfn-firstcluster.img": "bad_cluster_reference",
+    "bad-24-lfn-trailing-space.img": "bad_directory_entry",
 }
 
 

@@ -12,6 +12,7 @@ import time
 from typing import Optional
 
 from . import geometry as G
+from . import lfn as LFN
 from .errors import AllocationError, NameError
 from .geometry import (
     ATTR_ARCHIVE,
@@ -196,7 +197,7 @@ class ImageBuilder:
     # Directory tree construction
     # ------------------------------------------------------------------
     def add_file(self, name11: bytes, data: bytes, parent_head: int = 0,
-                 fragment: bool = False) -> int:
+                 fragment: bool = False, long_name: str | None = None) -> int:
         n_clusters = max(1, (len(data) + self.bpc - 1) // self.bpc) if data else 0
         if n_clusters == 0:
             chain: list[int] = []
@@ -213,11 +214,12 @@ class ImageBuilder:
         )
         listing.append({
             "name": name11, "attr": ATTR_ARCHIVE, "head": head,
-            "size": len(data),
+            "size": len(data), "long_name": long_name,
         })
         return head
 
-    def add_directory(self, name11: bytes, parent_head: int = 0) -> int:
+    def add_directory(self, name11: bytes, parent_head: int = 0,
+                      long_name: str | None = None) -> int:
         head = self.allocate_contiguous(1)[0]
         self.dir_listings[head] = []
         self.dir_parents[head] = parent_head
@@ -227,6 +229,7 @@ class ImageBuilder:
         )
         listing.append({
             "name": name11, "attr": ATTR_DIRECTORY, "head": head, "size": 0,
+            "long_name": long_name,
         })
         return head
 
@@ -287,6 +290,15 @@ class ImageBuilder:
         struct.pack_into("<I", raw, DIR_FILE_SIZE, item.get("size", 0))
         return bytes(raw)
 
+    def _entry_group_bytes(self, item: dict) -> bytes:
+        """Return the full slot group: optional reverse-order LFN chain + short."""
+        short = self._entry_bytes(item)
+        long_name = item.get("long_name")
+        if not long_name:
+            return short
+        lfn_slots = LFN.encode_lfn_chain(long_name, item["name"])
+        return b"".join(lfn_slots) + short
+
     def _dot_entries(self, head: int, parent_head: int) -> bytes:
         dot = bytearray(DIR_ENTRY_SIZE)
         dot[DIR_NAME:DIR_NAME + 11] = b".          "
@@ -344,7 +356,7 @@ class ImageBuilder:
         label[DIR_ATTR] = ATTR_VOLUME_ID
         root_bytes += bytes(label)
         for item in self.root_listing:
-            root_bytes += self._entry_bytes(item)
+            root_bytes += self._entry_group_bytes(item)
         root_bytes += b"\x00" * DIR_ENTRY_SIZE
         if len(root_bytes) > self.root_entries * DIR_ENTRY_SIZE:
             raise NameError("root directory overflow")
@@ -356,7 +368,7 @@ class ImageBuilder:
             off = self.cluster_offset(head)
             body = self._dot_entries(head, parent_head)
             for item in items:
-                body += self._entry_bytes(item)
+                body += self._entry_group_bytes(item)
             body += b"\x00" * DIR_ENTRY_SIZE
             if len(body) > self.bpc:
                 raise NameError(f"subdirectory at cluster {head} overflows one cluster")
